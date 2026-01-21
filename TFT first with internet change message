@@ -24,7 +24,7 @@ const long  gmtOffset_sec = 8 * 3600;   // HKT = UTC+8
 const int   daylightOffset_sec = 0;
 
 // ── Remote message (CHANGE THIS URL) ────────────────────
-const char* messageUrl = "https://pastebin.com/raw/ddbND3TC";  // ← PASTE YOUR RAW LINK HERE
+const char* messageUrl = "https://raw.githubusercontent.com/curryyuen/ESP32-project/refs/heads/main/text%20for%20instant";  // ← PASTE YOUR RAW LINK HERE
 
 String currentTemp = "--";
 String customMessage = "<3";   // fallback / initial
