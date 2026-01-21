@@ -1,0 +1,258 @@
+/*
+   Simple TFT Clock + Temperature + Remote Message for Hong Kong
+   - ESP32-C3 + ST7789
+   - HKO weather
+   - Remote message via raw paste URL
+   - Flicker-reduced redraw
+*/
+
+#include <ArduinoJson.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <time.h>
+#include <TFT_eSPI.h>
+
+TFT_eSPI tft = TFT_eSPI();
+
+// ── WiFi ────────────────────────────────────────────────
+const char* ssid     = "_LinksysSetup240";
+const char* password = "kmgtjhubkg";
+
+// ── NTP ─────────────────────────────────────────────────
+const char* ntpServer = "ntp6.aliyun.com";
+const long  gmtOffset_sec = 8 * 3600;   // HKT = UTC+8
+const int   daylightOffset_sec = 0;
+
+// ── Remote message (CHANGE THIS URL) ────────────────────
+const char* messageUrl = "https://pastebin.com/raw/ddbND3TC";  // ← PASTE YOUR RAW LINK HERE
+
+String currentTemp = "--";
+String customMessage = "<3";   // fallback / initial
+
+uint32_t lastWeatherUpdate  = 0;
+uint32_t lastMessageUpdate  = 0;
+
+void setup() {
+  Serial.begin(115200);
+  delay(100);
+  Serial.println("\nStarting...");
+
+  tft.init();
+  tft.setRotation(0);           // adjust 0–3 if needed
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+
+  // Connecting message...
+  tft.setTextSize(2);
+  tft.setCursor(20, 100);
+  tft.print("Connecting WiFi...");
+  
+  WiFi.begin(ssid, password);
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) {
+    delay(500);
+    tft.print(".");
+    Serial.print(".");
+  }
+
+  tft.fillRect(20, 100, 200, 30, TFT_BLACK); // clear
+
+  if (WiFi.status() == WL_CONNECTED) {
+    tft.setTextColor(TFT_GREEN);
+    tft.setCursor(20, 100);
+    tft.print("WiFi Connected!");
+    Serial.println("\nWiFi OK, IP: " + WiFi.localIP().toString());
+  } else {
+    tft.setTextColor(TFT_RED);
+    tft.setCursor(20, 100);
+    tft.print("WiFi Failed!");
+    Serial.println("\nWiFi failed!");
+    while (true) delay(1000);
+  }
+
+  delay(1500);
+  tft.fillRect(0, 100, 240, 40, TFT_BLACK);
+
+  configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+  Serial.println("NTP sync started...");
+
+  initialDraw();
+  updateTemperature();
+  updateCustomMessage();   // ← initial fetch
+}
+
+void loop() {
+  struct tm timeinfo;
+  if (!getLocalTime(&timeinfo)) {
+    Serial.println("Waiting for NTP...");
+    delay(2000);
+    return;
+  }
+
+  displayChangedParts(timeinfo);
+
+  // Weather every 10 min
+  if (millis() - lastWeatherUpdate > 600000UL) {
+    lastWeatherUpdate = millis();
+    updateTemperature();
+  }
+
+  // Message every 10 min (600000 ms) – change to 300000 for 5 min if you want faster
+  if (millis() - lastMessageUpdate > 600UL) {
+    lastMessageUpdate = millis();
+    updateCustomMessage();
+  }
+
+  delay(200);   // ~5 Hz update – smooth seconds
+}
+
+// ────────────────────────────────────────────────
+// Initial full draw (static parts)
+// ────────────────────────────────────────────────
+void initialDraw() {
+  tft.setTextSize(2);
+  tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+  tft.setCursor(30, 20);
+  tft.print("Date:");
+
+  tft.setTextSize(2);
+  tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  tft.setCursor(20, 55);
+  tft.print("Hong Kong");
+
+  // We'll draw the changeable message in displayChangedParts()
+}
+
+// ────────────────────────────────────────────────
+// Only redraw changed areas – anti-flicker
+// ────────────────────────────────────────────────
+void displayChangedParts(struct tm &timeinfo) {
+  static char oldTimeStr[9] = "  :  :  ";
+  static int  oldDay = -1;
+  static String oldTempStr = "--";
+  static String oldMessage = "";
+
+  char newTimeStr[9];
+  sprintf(newTimeStr, "%02d:%02d:%02d", timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
+
+  // ── Date ───────────────────────────────────────
+  if (timeinfo.tm_mday != oldDay) {
+    tft.fillRect(100, 20, 140, 25, TFT_BLACK);
+    tft.setTextSize(2);
+    tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+    tft.setCursor(100, 20);
+    tft.printf("%04d-%02d-%02d", timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday);
+    oldDay = timeinfo.tm_mday;
+  }
+
+  // ── Time ───────────────────────────────────────
+  if (strcmp(newTimeStr, oldTimeStr) != 0) {
+    tft.fillRect(20, 80, 200, 60, TFT_BLACK);
+    tft.setTextSize(4);
+    tft.setTextColor(TFT_WHITE, TFT_BLACK);
+    tft.setCursor(20, 80);
+    tft.print(newTimeStr);
+    strcpy(oldTimeStr, newTimeStr);
+  }
+
+  // ── Temperature ────────────────────────────────
+  if (currentTemp != oldTempStr) {
+    tft.fillRect(40, 210, 160, 35, TFT_BLACK);
+    tft.setTextSize(2);
+    tft.setTextColor(TFT_CYAN, TFT_BLACK);
+    tft.setCursor(40, 210);
+    tft.printf("Temp: %s degree", currentTemp.c_str());
+    oldTempStr = currentTemp;
+  }
+
+  // ── Custom Message (centered, redraw only if changed) ────────
+  if (customMessage != oldMessage) {
+    tft.fillRect(10, 145, 220, 40, TFT_BLACK);   // wide clear area (messages vary in length)
+
+    tft.setTextSize(2);
+    tft.setTextColor(TFT_MAGENTA, TFT_BLACK);    // fun color – change if you want
+
+    // Rough center alignment
+    int textWidth = customMessage.length() * 12;               // approx 6px/char at size 2
+    int xPos = (240 - textWidth) / 2;
+    if (xPos < 10) xPos = 10;                                  // don't go off left
+
+    tft.setCursor(xPos, 150);
+    tft.print(customMessage);
+
+    oldMessage = customMessage;
+  }
+}
+
+// ────────────────────────────────────────────────
+// Fetch HKO temperature (unchanged)
+// ────────────────────────────────────────────────
+void updateTemperature() {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  HTTPClient http;
+  String url = "https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=rhrread&lang=en";
+  http.begin(url);
+  int httpCode = http.GET();
+
+  if (httpCode == HTTP_CODE_OK) {
+    String payload = http.getString();
+    DynamicJsonDocument doc(4096);
+    DeserializationError error = deserializeJson(doc, payload);
+
+    if (!error) {
+      JsonArray tempArray = doc["temperature"]["data"];
+      if (!tempArray.isNull()) {
+        for (JsonObject st : tempArray) {
+          String place = st["place"].as<String>();
+          if (place == "Hong Kong Observatory") {
+            currentTemp = st["value"].as<String>();
+            Serial.println("HKO Temp: " + currentTemp);
+            http.end();
+            return;
+          }
+        }
+        // fallback to first entry
+        if (tempArray.size() > 0) {
+          currentTemp = tempArray[0]["value"].as<String>();
+        }
+      }
+    }
+  }
+  http.end();
+}
+
+// ────────────────────────────────────────────────
+// NEW: Fetch custom message from raw URL
+// ────────────────────────────────────────────────
+void updateCustomMessage() {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("No WiFi → skipping message update");
+    return;
+  }
+
+  HTTPClient http;
+  http.begin(messageUrl);
+  Serial.print("Fetching message from: "); Serial.println(messageUrl);
+
+  int httpCode = http.GET();
+
+  if (httpCode == HTTP_CODE_OK) {
+    String newMsg = http.getString();
+    newMsg.trim();                           // remove trailing newline/spaces
+
+    // Basic sanity: not empty, not ridiculously long
+    if (newMsg.length() > 0 && newMsg.length() < 60) {
+      if (newMsg != customMessage) {
+        customMessage = newMsg;
+        Serial.println("→ New message set: " + customMessage);
+      }
+    } else {
+      Serial.println("Message invalid (empty or too long)");
+    }
+  } else {
+    Serial.printf("→ HTTP error: %d\n", httpCode);
+  }
+
+  http.end();
+}
