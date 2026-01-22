@@ -257,7 +257,7 @@ void updateCustomMessage() {
 
       if (price > 0) {  // valid price check
         char buf[40];
-        snprintf(buf, sizeof(buf), "ONDS: $%.2f (%.1f%%)", price, changePct);
+        snprintf(buf, sizeof(buf), "ONDS:$%.2f (%.1f%%)", price, changePct);
 
         String newMsg = String(buf);
 
